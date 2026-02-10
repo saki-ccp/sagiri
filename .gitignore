@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+.gradle_tmp/
+**/build/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+.local.properties
+local.properties
+
+# Keystore (VERY IMPORTANT)
+keystore/
+keystore.properties
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
