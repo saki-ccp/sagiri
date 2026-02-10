@@ -1,4 +1,4 @@
-# Gradle
+# Gradle / build
 .gradle/
 .gradle_tmp/
 **/build/
