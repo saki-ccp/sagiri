@@ -74,21 +74,20 @@ class ChatRepository(
         return lines.joinToString("\n")
     }
 
-    private fun buildRealtimeContext(
-        todos: List<me.atri.data.db.entity.TodoEntity>,
-        includeTime: Boolean,
-        includeTodo: Boolean
-    ): String {
+    private fun buildTimeHeader(): String {
         val now = ZonedDateTime.now(zoneId)
         val dateText = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
         val timeText = now.format(DateTimeFormatter.ofPattern("HH:mm"))
         val weekday = now.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.CHINA)
+        return "【实时信息】当前北京时间：$dateText $timeText（$weekday，UTC+8）"
+    }
 
+    private fun buildRealtimeContext(
+        todos: List<me.atri.data.db.entity.TodoEntity>,
+        includeTodo: Boolean
+    ): String {
         val lines = mutableListOf<String>()
-        lines.add("【实时信息】（以此为准）")
-        if (includeTime) {
-            lines.add("当前北京时间：$dateText $timeText（$weekday，UTC+8）")
-        }
+        lines.add(buildTimeHeader())
         if (includeTodo) {
             lines.add(buildTodoSummary(todos))
             lines.add("仅在用户明确询问待办/任务/完成情况时才引用清单内容。")
@@ -106,12 +105,8 @@ class ChatRepository(
     private fun shouldIncludeTime(content: String?): Boolean {
         val trimmed = content?.trim().orEmpty()
         if (trimmed.isBlank()) return false
-        val keywords = Regex("(几点|时间|日期|几号|星期|周几|几月|几日|哪天)")
+        val keywords = Regex("(几点|时间|日期|几号|星期|周几|几月|几日|哪天|什么时候|多少号)")
         return keywords.containsMatchIn(trimmed)
-    }
-
-    private fun shouldPrioritizeRealtime(content: String?): Boolean {
-        return shouldIncludeTodo(content) || shouldIncludeTime(content)
     }
 
     suspend fun sendMessage(
@@ -129,11 +124,11 @@ class ChatRepository(
             messageDao.insert(userMessage)
             markConversationTouched(userMessage.timestamp)
 
-            val prioritizeRealtime = shouldPrioritizeRealtime(content)
+            val needsTimeFocus = shouldIncludeTime(content) || shouldIncludeTodo(content)
             val messages = buildChatMessages(content)
             val reply = openAiClient.chat(
                 messages,
-                temperature = if (prioritizeRealtime) 0.2 else 0.7
+                temperature = if (needsTimeFocus) 0.2 else 0.7
             ).getOrThrow()
             Result.success(ChatResult(reply = reply))
         } catch (e: Exception) {
@@ -146,11 +141,11 @@ class ChatRepository(
         userContent: String
     ): Result<ChatResult> = withContext(Dispatchers.IO) {
         try {
-            val prioritizeRealtime = shouldPrioritizeRealtime(userContent)
+            val needsTimeFocus = shouldIncludeTime(userContent) || shouldIncludeTodo(userContent)
             val messages = buildChatMessages(userContent)
             val reply = openAiClient.chat(
                 messages,
-                temperature = if (prioritizeRealtime) 0.2 else 0.7
+                temperature = if (needsTimeFocus) 0.2 else 0.7
             ).getOrThrow()
             Result.success(ChatResult(reply = reply))
         } catch (e: Exception) {
@@ -276,30 +271,25 @@ class ChatRepository(
         }
 
     private suspend fun buildChatMessages(latestUserContent: String? = null): List<OpenAiChatRequest.Message> {
-        val includeTime = shouldIncludeTime(latestUserContent)
         val includeTodo = shouldIncludeTodo(latestUserContent)
-        val prioritizeRealtime = includeTime || includeTodo
-        val historyLimit = if (prioritizeRealtime) 12 else 20
+        val askingTime = shouldIncludeTime(latestUserContent)
+        val historyLimit = if (askingTime || includeTodo) 12 else 20
         val history = messageDao.getRecentMessages(historyLimit).reversed()
         val messages = mutableListOf<OpenAiChatRequest.Message>()
-        val todos = todoRepository.getAllTodos()
-        val realtimeContext = if (prioritizeRealtime) {
-            buildRealtimeContext(todos, includeTime, includeTodo)
-        } else {
-            null
-        }
+        val todos = if (includeTodo) todoRepository.getAllTodos() else emptyList()
 
+        // 系统提示词始终包含当前时间，让模型始终有时间感知
+        val systemPrompt = SakiPrompts.CHAT_SYSTEM_PROMPT.trim() + "\n" + buildTimeHeader()
         messages.add(
-            OpenAiChatRequest.Message(
-                role = "system",
-                content = SakiPrompts.CHAT_SYSTEM_PROMPT.trim()
-            )
+            OpenAiChatRequest.Message(role = "system", content = systemPrompt)
         )
-        if (realtimeContext != null) {
+
+        // 如果涉及待办，额外注入待办信息
+        if (includeTodo) {
             messages.add(
                 OpenAiChatRequest.Message(
                     role = "system",
-                    content = realtimeContext
+                    content = buildRealtimeContext(todos, includeTodo = true)
                 )
             )
         }
@@ -307,13 +297,14 @@ class ChatRepository(
         history.forEachIndexed { index, message ->
             val role = if (message.isFromAtri) "assistant" else "user"
             val isLastUser = !message.isFromAtri && index == history.lastIndex
-            if (realtimeContext != null && prioritizeRealtime && isLastUser) {
-                messages.add(
-                    OpenAiChatRequest.Message(
-                        role = "system",
-                        content = realtimeContext
-                    )
-                )
+            // 用户问时间/待办时，在最后一条用户消息前再次强调实时信息
+            if (isLastUser && (askingTime || includeTodo)) {
+                val reminder = if (askingTime) {
+                    buildTimeHeader() + "\n请严格根据以上时间回答用户的问题。"
+                } else {
+                    buildRealtimeContext(todos, includeTodo = true)
+                }
+                messages.add(OpenAiChatRequest.Message(role = "system", content = reminder))
             }
             messages.add(OpenAiChatRequest.Message(role = role, content = message.content))
         }

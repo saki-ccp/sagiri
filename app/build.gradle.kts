@@ -128,21 +128,15 @@ dependencies {
     // DataStore
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
-    // Network (OkHttp + Retrofit + SSE)
+    // Network (OkHttp)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
-    implementation("com.squareup.retrofit2:retrofit:2.11.0")
-    implementation("com.jakewharton.retrofit:retrofit2-kotlinx-serialization-converter:1.0.0")
 
     // Kotlinx Serialization
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
     // Image Loading
     implementation("io.coil-kt:coil-compose:2.7.0")
-
-    // WorkManager
-    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     // Markdown Rendering
     implementation("com.halilibo.compose-richtext:richtext-ui-material3:0.17.0")

@@ -52,19 +52,23 @@ class DiaryRepository(
         }
         val prompt = SakiPrompts.buildDiaryPrompt(dateKey, conversationLog).trim()
 
-        val reply = openAiClient.chat(
-            messages = listOf(
-                me.atri.data.api.request.OpenAiChatRequest.Message(
-                    role = "system",
-                    content = SakiPrompts.CHAT_SYSTEM_PROMPT.trim()
+        val reply = try {
+            openAiClient.chat(
+                messages = listOf(
+                    me.atri.data.api.request.OpenAiChatRequest.Message(
+                        role = "system",
+                        content = SakiPrompts.CHAT_SYSTEM_PROMPT.trim()
+                    ),
+                    me.atri.data.api.request.OpenAiChatRequest.Message(
+                        role = "user",
+                        content = prompt
+                    )
                 ),
-                me.atri.data.api.request.OpenAiChatRequest.Message(
-                    role = "user",
-                    content = prompt
-                )
-            ),
-            temperature = 0.6
-        ).getOrThrow()
+                temperature = 0.6
+            ).getOrThrow()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
 
         val trimmedLines = reply.lines().map { it.trim() }.filter { it.isNotBlank() }
         val moodLine = trimmedLines.lastOrNull { it.startsWith("心情：") }
