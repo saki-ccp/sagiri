@@ -1,11 +1,12 @@
 package me.atri.data.db.entity
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import me.atri.data.model.Attachment
 import java.util.UUID
 
-@Entity(tableName = "messages")
+@Entity(tableName = "messages", indices = [Index(value = ["isDeleted", "timestamp"])])
 data class MessageEntity(
     @PrimaryKey
     val id: String = UUID.randomUUID().toString(),

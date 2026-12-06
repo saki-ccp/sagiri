@@ -81,7 +81,7 @@ fun ChatTopBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = onOpenPlanner) {
-                            Icon(Icons.Outlined.TaskAlt, contentDescription = "???????")
+                            Icon(Icons.Outlined.TaskAlt, contentDescription = "打开日程安排")
                         }
                         IconButton(onClick = onOpenDiary) {
                             DiaryIcon()

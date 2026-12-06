@@ -4,16 +4,50 @@ import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 import me.atri.data.db.entity.MessageEntity
 
+data class MessageDayCount(val day: String, val count: Int)
+
 @Dao
 interface MessageDao {
-    @Query("SELECT * FROM messages WHERE isDeleted = 0 ORDER BY timestamp ASC")
-    fun observeAll(): Flow<List<MessageEntity>>
+    @Query("SELECT * FROM messages WHERE isDeleted = 0 AND timestamp < :before ORDER BY timestamp DESC, rowid DESC LIMIT :limit")
+    fun observeHistory(before: Long, limit: Int): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE isDeleted = 0 ORDER BY timestamp DESC LIMIT :limit")
+    @Query("""
+        SELECT day, COUNT(*) AS count FROM (
+            SELECT date(timestamp / 1000.0, 'unixepoch', '+8 hours') AS day
+            FROM messages WHERE isDeleted = 0
+        ) WHERE day IS NOT NULL GROUP BY day ORDER BY day DESC
+    """)
+    fun observeMessageDays(): Flow<List<MessageDayCount>>
+
+    @Query("SELECT * FROM messages WHERE isDeleted = 0 ORDER BY timestamp DESC, rowid DESC LIMIT :limit")
     suspend fun getRecentMessages(limit: Int): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE isDeleted = 0 ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE isDeleted = 0 ORDER BY timestamp ASC, rowid ASC")
     suspend fun getAllMessages(): List<MessageEntity>
+
+    @Query("""
+        SELECT m.* FROM messages AS m JOIN messages AS target ON target.id = :id
+        WHERE m.isDeleted = 0 AND m.timestamp <= target.timestamp
+        AND (m.timestamp < target.timestamp OR m.rowid <= target.rowid)
+        ORDER BY m.timestamp DESC, m.rowid DESC LIMIT :limit
+    """)
+    suspend fun getHistoryThrough(id: String, limit: Int): List<MessageEntity>
+
+    @Query("""
+        SELECT m.* FROM messages AS m JOIN messages AS target ON target.id = :id
+        WHERE m.isDeleted = 0 AND m.isFromAtri = 0 AND m.timestamp <= target.timestamp
+        AND (m.timestamp < target.timestamp OR m.rowid < target.rowid)
+        ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1
+    """)
+    suspend fun getPreviousUserMessage(id: String): MessageEntity?
+
+    @Query("""
+        SELECT m.* FROM messages AS m JOIN messages AS target ON target.id = :id
+        WHERE m.isDeleted = 0 AND m.timestamp >= target.timestamp
+        AND (m.timestamp > target.timestamp OR m.rowid > target.rowid)
+        ORDER BY m.timestamp ASC, m.rowid ASC LIMIT 1
+    """)
+    suspend fun getNextMessage(id: String): MessageEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: MessageEntity)

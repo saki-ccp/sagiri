@@ -14,21 +14,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.ContentScale
 import coil.request.ImageRequest
 import coil.compose.AsyncImage
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.graphics.Color
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import me.atri.data.datastore.PreferencesStore
 import me.atri.ui.chat.ChatScreen
 import me.atri.ui.diary.DiaryScreen
@@ -36,7 +32,6 @@ import me.atri.ui.planner.PlannerScreen
 import me.atri.ui.settings.SettingsScreen
 import me.atri.ui.theme.AtriTheme
 import org.koin.android.ext.android.inject
-import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
     private val preferencesStore: PreferencesStore by inject()
@@ -59,23 +54,17 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class AppScreen {
-    LOADING, CHAT, SETTINGS, DIARY, PLANNER
+    CHAT, SETTINGS, DIARY, PLANNER
 }
 
 @Composable
 fun AtriApp(preferencesStore: PreferencesStore) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var isFirstLaunch by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(preferencesStore, lifecycleOwner) {
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            preferencesStore.isFirstLaunch.collectLatest { value ->
-                isFirstLaunch = value
-            }
-        }
+    LaunchedEffect(preferencesStore) {
+        preferencesStore.modelConnection.first()
     }
-    var showSettings by remember { mutableStateOf(false) }
-    var showDiary by remember { mutableStateOf(false) }
-    var showPlanner by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showDiary by rememberSaveable { mutableStateOf(false) }
+    var showPlanner by rememberSaveable { mutableStateOf(false) }
     var chatWelcomeDismissed by rememberSaveable { mutableStateOf(false) }
     val backgroundPath by preferencesStore.backgroundPath.collectAsStateWithLifecycle(initialValue = "")
     val backgroundOpacity by preferencesStore.backgroundOpacity.collectAsStateWithLifecycle(initialValue = 0.8f)
@@ -88,15 +77,7 @@ fun AtriApp(preferencesStore: PreferencesStore) {
         }
     }
 
-    // 首次启动时自动标记为非首次，跳过 WelcomeScreen
-    LaunchedEffect(isFirstLaunch) {
-        if (isFirstLaunch == true) {
-            preferencesStore.setFirstLaunch(false)
-        }
-    }
-
     val currentScreen = when {
-        isFirstLaunch == null -> AppScreen.LOADING
         showSettings -> AppScreen.SETTINGS
         showDiary -> AppScreen.DIARY
         showPlanner -> AppScreen.PLANNER
@@ -137,14 +118,6 @@ fun AtriApp(preferencesStore: PreferencesStore) {
                 label = "screenTransition"
             ) { screen ->
                 when (screen) {
-                    AppScreen.LOADING -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator()
-                        }
-                    }
                     AppScreen.SETTINGS -> SettingsScreen(onNavigateBack = { showSettings = false })
                     AppScreen.DIARY -> DiaryScreen(onNavigateBack = { showDiary = false })
                     AppScreen.PLANNER -> PlannerScreen(onNavigateBack = { showPlanner = false })

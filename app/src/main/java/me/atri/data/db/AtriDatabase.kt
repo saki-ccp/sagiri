@@ -19,6 +19,8 @@ import me.atri.data.db.entity.MemoryEntity
 import me.atri.data.db.entity.MessageEntity
 import me.atri.data.db.entity.TodoEntity
 import me.atri.data.db.entity.MessageVersionEntity
+import me.atri.data.model.Attachment
+import me.atri.data.model.AttachmentType
 
 @Database(
     entities = [
@@ -29,7 +31,7 @@ import me.atri.data.db.entity.MessageVersionEntity
         MemoEntity::class,
         MemoryEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 @TypeConverters(AttachmentTypeConverters::class)
@@ -45,23 +47,46 @@ abstract class AtriDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AtriDatabase? = null
 
+        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean =
+            db.query("PRAGMA table_info($table)").use { rows ->
+                val nameIndex = rows.getColumnIndexOrThrow("name")
+                while (rows.moveToNext()) {
+                    if (rows.getString(nameIndex) == column) return@use true
+                }
+                false
+            }
+
+        private fun createMessageVersions(db: SupportSQLiteDatabase) {
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS message_versions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    messageId TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    attachments TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    versionIndex INTEGER NOT NULL,
+                    FOREIGN KEY(messageId) REFERENCES messages(id) ON DELETE CASCADE
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_message_versions_messageId_versionIndex ON message_versions(messageId, versionIndex)")
+        }
+
+        private fun migrateImageUris(db: SupportSQLiteDatabase, table: String) {
+            if (hasColumn(db, table, "attachments")) return
+            db.execSQL("ALTER TABLE $table ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+            db.query("SELECT id, imageUri FROM $table WHERE imageUri IS NOT NULL AND trim(imageUri) <> ''").use { rows ->
+                while (rows.moveToNext()) {
+                    val attachment = Attachment(type = AttachmentType.IMAGE, url = rows.getString(1), mime = "image/*")
+                    val attachments = AttachmentTypeConverters.toJson(listOf(attachment))
+                    db.execSQL("UPDATE $table SET attachments = ? WHERE id = ?", arrayOf(attachments, rows.getString(0)))
+                }
+            }
+        }
+
         // Migration from version 1 to 2
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 娣诲姞 message_versions 琛?
-                db.execSQL("""
-                    CREATE TABLE IF NOT EXISTS message_versions (
-                        id TEXT NOT NULL PRIMARY KEY,
-                        messageId TEXT NOT NULL,
-                        content TEXT NOT NULL,
-                        attachments TEXT NOT NULL,
-                        timestamp INTEGER NOT NULL,
-                        versionIndex INTEGER NOT NULL,
-                        FOREIGN KEY(messageId) REFERENCES messages(id) ON DELETE CASCADE
-                    )
-                """)
-                db.execSQL("CREATE INDEX IF NOT EXISTS index_message_versions_messageId_versionIndex ON message_versions(messageId, versionIndex)")
-                // 娣诲姞鐗堟湰鎺у埗瀛楁鍒?messages 琛?
+                createMessageVersions(db)
                 db.execSQL("ALTER TABLE messages ADD COLUMN currentVersionIndex INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE messages ADD COLUMN totalVersions INTEGER NOT NULL DEFAULT 1")
             }
@@ -119,16 +144,38 @@ abstract class AtriDatabase : RoomDatabase() {
         // Migration from version 5 to 6
         private val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 娣诲姞 mood 瀛楁鍒?messages 琛?
-                db.execSQL("ALTER TABLE messages ADD COLUMN mood TEXT")
+                if (!hasColumn(db, "messages", "mood")) {
+                    db.execSQL("ALTER TABLE messages ADD COLUMN mood TEXT")
+                }
             }
         }
 
         // Migration from version 6 to 7
         private val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 绉婚櫎 thinking 鐩稿叧瀛楁锛堜繚鎸佹暟鎹笉涓級
-                db.execSQL("PRAGMA foreign_keys=OFF")
+                migrateImageUris(db, "messages")
+                migrateImageUris(db, "message_versions")
+                if (hasColumn(db, "messages", "originalContent")) {
+                    db.execSQL("""
+                        INSERT INTO message_versions (id, messageId, content, attachments, timestamp, versionIndex)
+                        SELECT id || ':original', id, originalContent, attachments, timestamp, 0
+                        FROM messages WHERE originalContent <> content AND totalVersions = 1
+                    """.trimIndent())
+                    db.execSQL("""
+                        INSERT INTO message_versions (id, messageId, content, attachments, timestamp, versionIndex)
+                        SELECT id || ':edited', id, content, attachments, coalesce(editedAt, timestamp), 1
+                        FROM messages WHERE originalContent <> content AND totalVersions = 1
+                    """.trimIndent())
+                    db.execSQL("""
+                        UPDATE messages SET currentVersionIndex = 1, totalVersions = 2
+                        WHERE originalContent <> content AND totalVersions = 1
+                    """.trimIndent())
+                }
+                db.execSQL("""
+                    CREATE TEMP TABLE message_versions_backup AS
+                    SELECT id, messageId, content, attachments, timestamp, versionIndex FROM message_versions
+                """.trimIndent())
+                db.execSQL("DROP TABLE message_versions")
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS messages_new (
@@ -159,7 +206,12 @@ abstract class AtriDatabase : RoomDatabase() {
                 )
                 db.execSQL("DROP TABLE messages")
                 db.execSQL("ALTER TABLE messages_new RENAME TO messages")
-                db.execSQL("PRAGMA foreign_keys=ON")
+                createMessageVersions(db)
+                db.execSQL("""
+                    INSERT INTO message_versions (id, messageId, content, attachments, timestamp, versionIndex)
+                    SELECT id, messageId, content, attachments, timestamp, versionIndex FROM message_versions_backup
+                """.trimIndent())
+                db.execSQL("DROP TABLE message_versions_backup")
             }
         }
 
@@ -202,7 +254,6 @@ abstract class AtriDatabase : RoomDatabase() {
 
         private val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("PRAGMA foreign_keys=OFF")
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS diary_new (
@@ -214,38 +265,41 @@ abstract class AtriDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+                db.execSQL("""
+                    INSERT INTO diary_new (date, summary, content, mood, timestamp)
+                    SELECT day, substr(trim(content), 1, 50), group_concat(content, char(10) || char(10)), mood, max(timestamp)
+                    FROM (
+                        SELECT coalesce(date(timestamp / 1000.0, 'unixepoch', '+8 hours'), '1970-01-01') AS day,
+                            content, mood, timestamp
+                        FROM diary
+                        ORDER BY timestamp DESC, id ASC
+                    )
+                    GROUP BY day
+                """.trimIndent())
                 db.execSQL("DROP TABLE IF EXISTS diary")
                 db.execSQL("ALTER TABLE diary_new RENAME TO diary")
-                db.execSQL("PRAGMA foreign_keys=ON")
+            }
+        }
+
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_isDeleted_timestamp ON messages(isDeleted, timestamp)")
             }
         }
 
         fun getInstance(context: Context): AtriDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
-                    context.applicationContext,
-                    AtriDatabase::class.java,
-                    "saki_database"
-                )
-                    .addMigrations(
-                        MIGRATION_1_2,
-                        MIGRATION_2_3,
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8,
-                        MIGRATION_8_9,
-                        MIGRATION_9_10,
-                        MIGRATION_10_11
-                    )
-                    // 浠呭湪寮€鍙戦樁娈典繚鐣欙紝鐢熶骇鐜搴旂Щ闄?
-                    // .fallbackToDestructiveMigration()
-                    .build()
-                INSTANCE = instance
-                instance
+                INSTANCE ?: build(context, "saki_database").also { INSTANCE = it }
             }
         }
+
+        internal fun build(context: Context, databaseName: String): AtriDatabase =
+            Room.databaseBuilder(context.applicationContext, AtriDatabase::class.java, databaseName)
+                .addMigrations(
+                    MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6,
+                    MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12
+                )
+                .build()
     }
 }
 

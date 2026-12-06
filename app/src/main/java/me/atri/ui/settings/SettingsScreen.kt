@@ -6,8 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -36,6 +38,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -99,19 +103,14 @@ fun SettingsScreen(
     ) { paddingValues ->
         var showClearConfirm by remember { mutableStateOf(false) }
         var showModelDialog by remember { mutableStateOf(false) }
-        var userName by rememberSaveable { mutableStateOf("") }
-        var apiUrl by rememberSaveable { mutableStateOf("") }
-        var apiKey by rememberSaveable { mutableStateOf("") }
-        var modelName by rememberSaveable { mutableStateOf("") }
-        var initialized by rememberSaveable { mutableStateOf(false) }
-
-        if (!initialized) {
-            userName = uiState.userName
-            apiUrl = uiState.apiUrl
-            apiKey = uiState.apiKey
-            modelName = uiState.modelName
-            initialized = true
-        }
+        var userNameDraft by rememberSaveable { mutableStateOf<String?>(null) }
+        var apiUrlDraft by rememberSaveable { mutableStateOf<String?>(null) }
+        var apiKeyDraft by remember { mutableStateOf<String?>(null) }
+        var modelDraft by rememberSaveable { mutableStateOf<String?>(null) }
+        val userName = userNameDraft ?: uiState.userName
+        val apiUrl = apiUrlDraft ?: uiState.apiUrl
+        val apiKey = apiKeyDraft ?: uiState.apiKey
+        val modelName = modelDraft ?: uiState.modelName
 
         Column(
             modifier = Modifier
@@ -138,7 +137,7 @@ fun SettingsScreen(
                     )
                     OutlinedTextField(
                         value = userName,
-                        onValueChange = { userName = it },
+                        onValueChange = { userNameDraft = it },
                         placeholder = { Text("夏生") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
@@ -170,7 +169,7 @@ fun SettingsScreen(
                     )
                     OutlinedTextField(
                         value = apiUrl,
-                        onValueChange = { apiUrl = it },
+                        onValueChange = { apiUrlDraft = it },
                         label = { Text("Base URL") },
                         placeholder = { Text("https://api.openai.com/v1") },
                         modifier = Modifier.fillMaxWidth(),
@@ -185,7 +184,11 @@ fun SettingsScreen(
                     }
                     OutlinedTextField(
                         value = apiKey,
-                        onValueChange = { apiKey = it },
+                        onValueChange = { apiKeyDraft = it },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        isError = uiState.apiKeyIssue != null,
+                        supportingText = uiState.apiKeyIssue?.let { issue -> { Text(issue) } },
                         label = { Text("API Key") },
                         placeholder = { Text("sk-...") },
                         modifier = Modifier.fillMaxWidth(),
@@ -194,13 +197,13 @@ fun SettingsScreen(
                     Button(
                         onClick = { viewModel.updateApiKey(apiKey) },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = apiKey.isNotBlank()
+                        enabled = apiKey.isNotBlank() || uiState.apiKey.isNotBlank() || uiState.apiKeyIssue != null
                     ) {
-                        Text("保存 Key")
+                        Text(if (apiKey.isBlank()) "清除 Key" else "保存 Key")
                     }
                     OutlinedTextField(
                         value = modelName,
-                        onValueChange = { modelName = it },
+                        onValueChange = { modelDraft = it },
                         label = { Text("模型") },
                         placeholder = { Text("deepseek-chat / gpt-4o-mini") },
                         modifier = Modifier.fillMaxWidth(),
@@ -329,7 +332,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "清空本地聊天与日记，回到全新状态。",
+                        text = "删除本地聊天、日记、待办和备忘录，保留模型配置和外观设置。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -369,7 +372,7 @@ fun SettingsScreen(
                         }
                     },
                     title = { Text("清空本地数据") },
-                    text = { Text("这会删除本地聊天与日记内容。") }
+                    text = { Text("这会永久删除本地聊天、日记、待办和备忘录。") }
                 )
             }
 
@@ -389,13 +392,16 @@ fun SettingsScreen(
                                 Text("正在加载模型列表...")
                             }
                         } else if (uiState.availableModels.isEmpty()) {
-                            Text("没有获取到模型")
+                            Text(uiState.statusMessage ?: "没有获取到模型")
                         } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(
+                                modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 uiState.availableModels.forEach { model ->
                                     TextButton(
                                         onClick = {
-                                            modelName = model
+                                            modelDraft = model
                                             viewModel.updateModelName(model)
                                             showModelDialog = false
                                         },

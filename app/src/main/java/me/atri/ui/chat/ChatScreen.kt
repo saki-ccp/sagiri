@@ -49,8 +49,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +62,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -127,8 +128,6 @@ private fun DateHeader(label: String) {
         }
     }
 }
-
-private fun ChatDateSection.lastMessageIndex(): Int = firstIndex + count
 
 private data class SelectedMessageState(
     val message: MessageEntity,
@@ -322,6 +321,7 @@ fun ChatScreen(
     var memoDraftTitle by remember { mutableStateOf("") }
     var memoDraftContent by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    var jumpingToHistoryPosition by remember { mutableStateOf(false) }
     var selectedMessage by remember { mutableStateOf<SelectedMessageState?>(null) }
     var listBounds by remember { mutableStateOf<Rect?>(null) }
     var inputBarHeight by remember { mutableStateOf(0.dp) }
@@ -329,8 +329,9 @@ fun ChatScreen(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    var pendingScrollIndex by rememberSaveable { mutableStateOf<Int?>(null) }
     val showWelcome = !welcomeDismissed
+    val latestVisibleMessageId = uiState.historyMessages.lastOrNull()?.id
+    val showOlderButton = uiState.hasOlderMessages || uiState.isLoadingOlder
 
     val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val navigationBarPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -347,19 +348,26 @@ fun ChatScreen(
         scope.launch { drawerState.close() }
     }
 
-    LaunchedEffect(uiState.displayItems.size, showWelcome) {
-        if (uiState.displayItems.isNotEmpty() && !showWelcome && pendingScrollIndex == null) {
-            val lastIndex = uiState.displayItems.lastIndex
-            listState.scrollToItem(lastIndex)
+    LaunchedEffect(latestVisibleMessageId, uiState.historyNavigation, showWelcome) {
+        if (latestVisibleMessageId != null && !showWelcome) {
+            val offset = if (showOlderButton) 1 else 0
+            jumpingToHistoryPosition = true
+            try {
+                listState.scrollToItem(uiState.displayItems.lastIndex + offset)
+            } finally {
+                jumpingToHistoryPosition = false
+            }
         }
     }
 
-    LaunchedEffect(pendingScrollIndex, showWelcome, uiState.displayItems.size) {
-        val target = pendingScrollIndex
-        if (!showWelcome && target != null && uiState.displayItems.isNotEmpty()) {
-            val bounded = target.coerceIn(0, uiState.displayItems.lastIndex)
-            listState.scrollToItem(bounded)
-            pendingScrollIndex = null
+    LaunchedEffect(listState, showWelcome) {
+        if (!showWelcome) {
+            snapshotFlow {
+                !jumpingToHistoryPosition && listState.isScrollInProgress && listState.firstVisibleItemIndex <= 2
+            }
+                .collect { nearTop ->
+                    if (nearTop && !drawerState.isOpen) viewModel.loadOlderMessages()
+                }
         }
     }
 
@@ -394,16 +402,17 @@ fun ChatScreen(
                         onSelect = { section ->
                             scope.launch {
                                 drawerState.close()
-                                if (uiState.displayItems.isNotEmpty()) {
-                                    val target = section
-                                        .lastMessageIndex()
-                                        .coerceAtMost(uiState.displayItems.lastIndex)
-                                    listState.animateScrollToItem(target)
-                                }
+                                viewModel.openHistoryDate(section.date)
                             }
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+                    if (uiState.historyDate != null) {
+                        DrawerAction(text = "回到最新消息") {
+                            scope.launch { drawerState.close() }
+                            viewModel.returnToLatestHistory()
+                        }
+                    }
                     DrawerAction(text = "前往设置") {
                         scope.launch { drawerState.close() }
                         onOpenSettings()
@@ -455,16 +464,14 @@ fun ChatScreen(
                     DailyWelcome(
                         state = welcomeState,
                         avatarPath = avatarPath,
-                        onStartChat = {
-                            pendingScrollIndex = uiState.displayItems.lastIndex.takeIf { it >= 0 }
-                            onDismissWelcome()
-                        }
+                        onStartChat = onDismissWelcome
                     )
                 } else {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .testTag("chat-history")
                             .onGloballyPositioned { listBounds = it.boundsInRoot() },
                         contentPadding = PaddingValues(
                             start = 16.dp,
@@ -474,6 +481,17 @@ fun ChatScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        if (showOlderButton) {
+                            item(key = "load-older") {
+                                TextButton(
+                                    onClick = viewModel::loadOlderMessages,
+                                    enabled = !uiState.isLoadingOlder,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (uiState.isLoadingOlder) "正在加载…" else "加载更早的消息")
+                                }
+                            }
+                        }
                         itemsIndexed(
                             uiState.displayItems,
                             key = { _, item ->
@@ -512,6 +530,13 @@ fun ChatScreen(
                                             }
                                         )
                                     }
+                                }
+                            }
+                        }
+                        if (uiState.historyDate != null) {
+                            item(key = "latest-history") {
+                                TextButton(onClick = viewModel::returnToLatestHistory, modifier = Modifier.fillMaxWidth()) {
+                                    Text("回到最新消息")
                                 }
                             }
                         }

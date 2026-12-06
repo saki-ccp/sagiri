@@ -4,12 +4,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.atri.data.model.AtriStatus
 import me.atri.data.repository.ChatRepository
 import me.atri.data.repository.DiaryRepository
@@ -21,6 +24,15 @@ import java.time.LocalDate
 import java.time.ZoneId
 import me.atri.utils.TimeUtils
 
+private val todoCompletionPrefix = Regex("^(?:完成|已完成|打勾|勾选|勾掉)[:：\\s]+(.+)$")
+private val todoCompletionSuffix = Regex("^(.+?)(?:完成了|已完成)$")
+
+internal fun extractTodoCompletion(content: String): String? {
+    val trimmed = content.trim().trimEnd('。', '！', '!').trimEnd()
+    val match = todoCompletionPrefix.matchEntire(trimmed) ?: todoCompletionSuffix.matchEntire(trimmed)
+    return match?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+}
+
 sealed interface ChatItem {
     data class MessageItem(val message: MessageEntity, val showTimestamp: Boolean) : ChatItem
     data class DateHeaderItem(val label: String, val date: LocalDate) : ChatItem
@@ -29,7 +41,6 @@ sealed interface ChatItem {
 data class ChatDateSection(
     val date: LocalDate,
     val label: String,
-    val firstIndex: Int,
     val count: Int
 )
 
@@ -38,6 +49,10 @@ data class ChatUiState(
     val displayItems: List<ChatItem> = emptyList(),
     val dateSections: List<ChatDateSection> = emptyList(),
     val currentDateLabel: String = "",
+    val historyDate: LocalDate? = null,
+    val historyNavigation: Long = 0,
+    val hasOlderMessages: Boolean = false,
+    val isLoadingOlder: Boolean = false,
     val isLoading: Boolean = false,
     val currentStatus: AtriStatus = AtriStatus.idle(),
     val error: String? = null,
@@ -51,11 +66,16 @@ class ChatViewModel(
     private val todoRepository: TodoRepository,
     private val memoRepository: MemoRepository
 ) : ViewModel() {
+    private data class HistoryRequest(
+        val date: LocalDate? = null,
+        val limit: Int = PAGE_SIZE,
+        val navigation: Long = 0
+    )
 
+    private val historyRequest = MutableStateFlow(HistoryRequest())
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
     private var currentSendJob: Job? = null
-    private var pendingUserMessageId: String? = null
 
     data class WelcomeUiState(
         val greeting: String = "",
@@ -68,25 +88,6 @@ class ChatViewModel(
     val welcomeUiState: StateFlow<WelcomeUiState> = _welcomeUiState.asStateFlow()
 
     private val zoneId: ZoneId = TimeUtils.CHINA_ZONE
-
-    private fun extractTodoCompletion(content: String): String? {
-        val trimmed = content.trim()
-        if (trimmed.isBlank()) return null
-        val patterns = listOf(
-            Regex("^(完成|已完成|打勾|勾选|勾掉)[:：\\s]+(.+)$"),
-            Regex("^(.+?)(完成了|已完成)$")
-        )
-        for (pattern in patterns) {
-            val match = pattern.find(trimmed) ?: continue
-            val candidate = match.groupValues.getOrNull(2)?.trim().orEmpty()
-            if (candidate.isNotBlank()) return candidate
-            if (match.groupValues.size > 1) {
-                val fallback = match.groupValues[1].trim()
-                if (fallback.isNotBlank()) return fallback
-            }
-        }
-        return null
-    }
 
     private fun extractTodoContent(content: String): String? {
         val trimmed = content.trim()
@@ -125,9 +126,8 @@ class ChatViewModel(
         }
     }
 
-    private fun buildDisplayPayload(messages: List<MessageEntity>): Triple<List<ChatItem>, List<ChatDateSection>, String> {
+    private fun buildDisplayItems(messages: List<MessageEntity>): List<ChatItem> {
         val items = mutableListOf<ChatItem>()
-        val sections = mutableListOf<ChatDateSection>()
         var lastDate: LocalDate? = null
         var lastMessage: MessageEntity? = null
 
@@ -135,113 +135,133 @@ class ChatViewModel(
             val date = Instant.ofEpochMilli(message.timestamp).atZone(zoneId).toLocalDate()
             if (date != lastDate) {
                 val label = buildDateDisplayLabel(date, zoneId)
-                sections.add(ChatDateSection(date = date, label = label, firstIndex = items.size, count = 0))
                 items.add(ChatItem.DateHeaderItem(label = label, date = date))
                 lastDate = date
                 lastMessage = null
             }
             val showTimestamp = shouldShowTimestamp(message, lastMessage, zoneId)
             items.add(ChatItem.MessageItem(message, showTimestamp))
-            if (sections.isNotEmpty()) {
-                val latest = sections.last()
-                sections[sections.lastIndex] = latest.copy(count = latest.count + 1)
-            }
             lastMessage = message
         }
 
-        val currentLabel = messages.lastOrNull()?.let { latest ->
-            val date = Instant.ofEpochMilli(latest.timestamp).atZone(zoneId).toLocalDate()
-            buildDateDisplayLabel(date, zoneId)
-        } ?: buildDateDisplayLabel(LocalDate.now(zoneId), zoneId)
-
-        return Triple(items, sections, currentLabel)
+        return items
     }
 
     private fun updateState(transform: (ChatUiState) -> ChatUiState) {
-        _uiState.update { current ->
-            val updated = transform(current)
-            val (items, sections, label) = buildDisplayPayload(updated.historyMessages)
-            updated.copy(displayItems = items, dateSections = sections, currentDateLabel = label)
-        }
+        _uiState.update(transform)
     }
 
     init {
         observeMessages()
         refreshWelcomeState()
-        updateState { it }
+        updateState { it.copy(currentDateLabel = buildDateDisplayLabel(LocalDate.now(zoneId), zoneId)) }
         viewModelScope.launch { diaryRepository.maybeGenerateTodayDiary() }
     }
 
     private fun observeMessages() {
         viewModelScope.launch {
-            chatRepository.observeMessages().collect { messages ->
-                updateState { it.copy(historyMessages = messages) }
+            historyRequest.collectLatest { request ->
+                val before = request.date?.plusDays(1)?.atStartOfDay(zoneId)?.toInstant()?.toEpochMilli()
+                    ?: Long.MAX_VALUE
+                chatRepository.observeMessages(before, request.limit + 1).collect { records ->
+                    if (request == historyRequest.value) {
+                        val messages = records.take(request.limit).asReversed()
+                        val date = messages.lastOrNull()?.let {
+                            Instant.ofEpochMilli(it.timestamp).atZone(zoneId).toLocalDate()
+                        } ?: LocalDate.now(zoneId)
+                        updateState {
+                            it.copy(
+                                historyMessages = messages,
+                                displayItems = buildDisplayItems(messages),
+                                currentDateLabel = buildDateDisplayLabel(date, zoneId),
+                                historyDate = request.date,
+                                historyNavigation = request.navigation,
+                                hasOlderMessages = records.size > request.limit,
+                                isLoadingOlder = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            chatRepository.observeMessageDays().collect { days ->
+                updateState {
+                    it.copy(dateSections = days.map { day ->
+                        val date = LocalDate.parse(day.day)
+                        ChatDateSection(date, buildDateDisplayLabel(date, zoneId), day.count)
+                    })
+                }
             }
         }
     }
 
+    fun loadOlderMessages() {
+        val state = _uiState.value
+        val request = historyRequest.value
+        if (!state.hasOlderMessages || state.isLoadingOlder || state.historyNavigation != request.navigation) return
+        updateState { it.copy(isLoadingOlder = true) }
+        historyRequest.value = request.copy(limit = request.limit + PAGE_SIZE)
+    }
+
+    fun openHistoryDate(date: LocalDate) {
+        historyRequest.value = HistoryRequest(date = date, navigation = historyRequest.value.navigation + 1)
+    }
+
+    fun returnToLatestHistory() {
+        val request = historyRequest.value
+        if (request.date == null) return
+        historyRequest.value = HistoryRequest(navigation = request.navigation + 1)
+    }
+
     fun sendMessage(content: String) {
         if (content.isBlank()) return
-        if (currentSendJob?.isActive == true) return
+        if (currentSendJob?.isCompleted == false) return
+        returnToLatestHistory()
 
         currentSendJob = viewModelScope.launch {
-            updateState { it.copy(isLoading = true, currentStatus = AtriStatus.Thinking) }
+            var pendingUserMessage: MessageEntity? = null
+            updateState { it.copy(isLoading = true, currentStatus = AtriStatus.Thinking, error = null) }
             try {
                 val todoContent = extractTodoContent(content)
                 if (todoContent != null) {
                     todoRepository.addTodo(todoContent)
-                }
-                val todoCompletion = extractTodoCompletion(content)
-                if (todoCompletion != null) {
-                    todoRepository.markTodoDoneByContent(todoCompletion)
-                }
-
-                val result = chatRepository.sendMessage(
-                    content = content,
-                    onUserMessagePrepared = { message -> pendingUserMessageId = message.id }
-                )
-
-                if (result.isSuccess) {
-                    val chatResult = result.getOrThrow()
-                    val timestamp = System.currentTimeMillis()
-                    val latestUser = _uiState.value.historyMessages.lastOrNull { !it.isFromAtri }?.timestamp
-                    val adjustedTimestamp = latestUser?.let { maxOf(timestamp, it + 1) } ?: timestamp
-
-                    val atriMessage = MessageEntity(
-                        content = chatResult.reply,
-                        isFromAtri = true,
-                        timestamp = adjustedTimestamp
-                    )
-                    chatRepository.persistAtriMessage(atriMessage)
-                    updateState { it.copy(currentStatus = AtriStatus.idle()) }
                 } else {
-                    val errorHint = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "未知错误"
-                    updateState { it.copy(error = "发送失败：$errorHint", currentStatus = AtriStatus.idle()) }
+                    extractTodoCompletion(content)?.let { todoRepository.markTodoDoneByContent(it) }
+                }
+                val chatResult = chatRepository.sendMessage(content) { pendingUserMessage = it }.getOrThrow()
+                val userMessage = checkNotNull(pendingUserMessage)
+                pendingUserMessage = null
+                // 回复已收到，完成短暂的本地写入，避免取消时只留下回复。
+                withContext(NonCancellable) {
+                    chatRepository.persistAtriMessage(
+                        userMessage.id,
+                        MessageEntity(
+                            content = chatResult.reply,
+                            isFromAtri = true,
+                            timestamp = maxOf(System.currentTimeMillis(), userMessage.timestamp + 1)
+                        )
+                    )
                 }
             } catch (cancel: CancellationException) {
-                cleanupCancelledSend()
+                pendingUserMessage?.let { message ->
+                    withContext(NonCancellable) { chatRepository.deleteMessage(message.id) }
+                }
                 throw cancel
+            } catch (error: Exception) {
+                updateState { it.copy(error = "发送失败：${error.message ?: "未知错误"}") }
             } finally {
-                pendingUserMessageId = null
-                updateState { it.copy(isLoading = false) }
+                updateState { it.copy(isLoading = false, currentStatus = AtriStatus.idle()) }
                 if (isActive) {
                     refreshWelcomeState()
-                    diaryRepository.maybeGenerateTodayDiary()
+                    viewModelScope.launch { diaryRepository.maybeGenerateTodayDiary() }
                 }
-                currentSendJob = null
             }
         }
     }
 
     fun cancelSending() {
         currentSendJob?.cancel()
-    }
-
-    private suspend fun cleanupCancelledSend() {
-        val logId = pendingUserMessageId ?: return
-        pendingUserMessageId = null
-        runCatching { chatRepository.deleteMessage(logId) }
-        updateState { it.copy(isLoading = false, currentStatus = AtriStatus.idle()) }
     }
 
     fun editMessage(message: MessageEntity, newContent: String) {
@@ -253,112 +273,35 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun deleteMessagesAfter(messageId: String) {
-        val messages = _uiState.value.historyMessages
-        val index = messages.indexOfFirst { it.id == messageId }
-        if (index != -1) {
-            val removed = messages.drop(index + 1)
-            removed.forEach { msg -> chatRepository.deleteMessage(msg.id) }
-        }
-    }
-
     fun deleteMessage(id: String) {
         viewModelScope.launch {
             chatRepository.deleteMessage(id)
         }
     }
 
-    fun regenerateMessage(message: MessageEntity? = null) {
-        if (currentSendJob?.isActive == true) return
-        currentSendJob = viewModelScope.launch {
-            try {
-                val all = _uiState.value.historyMessages
-                val target = message ?: all.lastOrNull { it.isFromAtri } ?: return@launch
-
-                val userMessage = if (target.isFromAtri) {
-                    val atriIndex = all.indexOfFirst { it.id == target.id }
-                    if (atriIndex <= 0) return@launch
-                    val index = (atriIndex - 1 downTo 0).firstOrNull { !all[it].isFromAtri } ?: return@launch
-                    all[index]
-                } else {
-                    val index = all.indexOfFirst { it.id == target.id }
-                    if (index == -1) return@launch
-                    all[index]
-                }
-
-                updateState { it.copy(isLoading = true, currentStatus = AtriStatus.Thinking) }
-                deleteMessagesAfter(userMessage.id)
-                val result = chatRepository.regenerateResponse(
-                    userMessageId = userMessage.id,
-                    userContent = userMessage.content
-                )
-
-                if (result.isSuccess) {
-                    val chatResult = result.getOrThrow()
-                    val atriMessage = MessageEntity(
-                        content = chatResult.reply,
-                        isFromAtri = true,
-                        timestamp = System.currentTimeMillis()
-                    )
-                    chatRepository.persistAtriMessage(atriMessage)
-                    updateState { it.copy(currentStatus = AtriStatus.idle()) }
-                } else {
-                    val hint = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "未知错误"
-                    updateState { it.copy(error = "重新生成失败：$hint", currentStatus = AtriStatus.idle()) }
-                }
-            } catch (cancel: CancellationException) {
-                updateState { it.copy(isLoading = false, currentStatus = AtriStatus.idle()) }
-                throw cancel
-            } finally {
-                updateState { it.copy(isLoading = false) }
-                if (isActive) refreshWelcomeState()
-                currentSendJob = null
-            }
-        }
+    fun regenerateMessage(message: MessageEntity) {
+        regenerateReply(message.id)
     }
 
     fun dismissRegeneratePrompt(shouldRegenerate: Boolean) {
-        if (currentSendJob?.isActive == true) return
+        val editedId = _uiState.value.editedMessageId
+        updateState { it.copy(showRegeneratePrompt = false, editedMessageId = null) }
+        if (shouldRegenerate && editedId != null) regenerateReply(editedId)
+    }
+
+    private fun regenerateReply(messageId: String) {
+        if (currentSendJob?.isCompleted == false) return
         currentSendJob = viewModelScope.launch {
+            updateState { it.copy(isLoading = true, currentStatus = AtriStatus.Thinking, error = null) }
             try {
-                val editedId = _uiState.value.editedMessageId
-                updateState { it.copy(showRegeneratePrompt = false, editedMessageId = null) }
-
-                if (shouldRegenerate && editedId != null) {
-                    val allMessages = _uiState.value.historyMessages
-                    val editedIndex = allMessages.indexOfFirst { it.id == editedId }
-                    val editedMessage = allMessages.getOrNull(editedIndex)
-
-                    if (editedMessage != null && !editedMessage.isFromAtri) {
-                        deleteMessagesAfter(editedId)
-                        updateState { it.copy(isLoading = true, currentStatus = AtriStatus.Thinking) }
-                        val result = chatRepository.regenerateResponse(
-                            userMessageId = editedMessage.id,
-                            userContent = editedMessage.content
-                        )
-
-                        if (result.isSuccess) {
-                            val chatResult = result.getOrThrow()
-                            val atriMessage = MessageEntity(
-                                content = chatResult.reply,
-                                isFromAtri = true,
-                                timestamp = System.currentTimeMillis()
-                            )
-                            chatRepository.persistAtriMessage(atriMessage)
-                            updateState { it.copy(currentStatus = AtriStatus.idle()) }
-                        } else {
-                            val hint = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "未知错误"
-                            updateState { it.copy(error = "重新生成失败：$hint", currentStatus = AtriStatus.idle()) }
-                        }
-                    }
-                }
+                chatRepository.regenerateResponse(messageId).getOrThrow()
             } catch (cancel: CancellationException) {
-                updateState { it.copy(isLoading = false, currentStatus = AtriStatus.idle()) }
                 throw cancel
+            } catch (error: Exception) {
+                updateState { it.copy(error = "重新生成失败：" + (error.message ?: "未知错误")) }
             } finally {
-                updateState { it.copy(isLoading = false) }
+                updateState { it.copy(isLoading = false, currentStatus = AtriStatus.idle()) }
                 if (isActive) refreshWelcomeState()
-                currentSendJob = null
             }
         }
     }
@@ -397,5 +340,9 @@ class ChatViewModel(
             daysSince in 2..6 -> "已经 ${daysSince} 天没聊天了，纱雾有点想你。"
             else -> "好久不见了，哥哥别再让纱雾等太久哦。"
         }
+    }
+
+    private companion object {
+        const val PAGE_SIZE = 50
     }
 }

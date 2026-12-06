@@ -1,6 +1,7 @@
 # Gradle / build
 .gradle/
 .gradle_tmp/
+.kotlin/
 **/build/
 
 # Android Studio / IntelliJ

@@ -1,12 +1,13 @@
 ﻿package me.atri.data.repository
 
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import me.atri.data.api.OpenAiClient
 import me.atri.data.api.request.OpenAiChatRequest
-import me.atri.data.datastore.PreferencesStore
+import me.atri.data.db.AtriDatabase
 import me.atri.data.db.dao.MessageDao
 import me.atri.data.db.dao.MessageVersionDao
 import me.atri.data.db.entity.MessageEntity
@@ -30,11 +31,13 @@ data class ChatResult(
 class ChatRepository(
     private val messageDao: MessageDao,
     private val messageVersionDao: MessageVersionDao,
-    private val preferencesStore: PreferencesStore,
+    private val database: AtriDatabase,
     private val openAiClient: OpenAiClient,
     private val todoRepository: TodoRepository
 ) {
-    fun observeMessages(): Flow<List<MessageEntity>> = messageDao.observeAll()
+    fun observeMessages(before: Long, limit: Int): Flow<List<MessageEntity>> = messageDao.observeHistory(before, limit)
+
+    fun observeMessageDays() = messageDao.observeMessageDays()
 
     private val zoneId: ZoneId = TimeUtils.CHINA_ZONE
     private val isoFormatter: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
@@ -82,23 +85,10 @@ class ChatRepository(
         return "【实时信息】当前北京时间：$dateText $timeText（$weekday，UTC+8）"
     }
 
-    private fun buildRealtimeContext(
-        todos: List<me.atri.data.db.entity.TodoEntity>,
-        includeTodo: Boolean
-    ): String {
-        val lines = mutableListOf<String>()
-        lines.add(buildTimeHeader())
-        if (includeTodo) {
-            lines.add(buildTodoSummary(todos))
-            lines.add("仅在用户明确询问待办/任务/完成情况时才引用清单内容。")
-        }
-        return lines.joinToString("\n")
-    }
-
     private fun shouldIncludeTodo(content: String?): Boolean {
         val trimmed = content?.trim().orEmpty()
         if (trimmed.isBlank()) return false
-        val keywords = Regex("(待办|任务|清单|计划|日程|todo|todolist|未完成|还差|剩下|打勾|勾选|完成了|已完成)")
+        val keywords = Regex("(待办|任务|清单|计划|日程|todo|未完成|还差|剩下|打勾|勾选|勾掉|完成了|已完成|^完成)", RegexOption.IGNORE_CASE)
         return keywords.containsMatchIn(trimmed)
     }
 
@@ -122,50 +112,62 @@ class ChatRepository(
             )
             onUserMessagePrepared(userMessage)
             messageDao.insert(userMessage)
-            markConversationTouched(userMessage.timestamp)
-
-            val needsTimeFocus = shouldIncludeTime(content) || shouldIncludeTodo(content)
-            val messages = buildChatMessages(content)
-            val reply = openAiClient.chat(
-                messages,
-                temperature = if (needsTimeFocus) 0.2 else 0.7
-            ).getOrThrow()
-            Result.success(ChatResult(reply = reply))
+            Result.success(ChatResult(reply = requestReply(userMessage)))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    suspend fun regenerateResponse(
-        userMessageId: String,
-        userContent: String
-    ): Result<ChatResult> = withContext(Dispatchers.IO) {
+    suspend fun regenerateResponse(messageId: String): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val needsTimeFocus = shouldIncludeTime(userContent) || shouldIncludeTodo(userContent)
-            val messages = buildChatMessages(userContent)
-            val reply = openAiClient.chat(
-                messages,
-                temperature = if (needsTimeFocus) 0.2 else 0.7
-            ).getOrThrow()
-            Result.success(ChatResult(reply = reply))
+            val target = messageDao.getMessageById(messageId)?.takeUnless { it.isDeleted } ?: error("这条消息已不存在")
+            val userMessage = if (target.isFromAtri) {
+                messageDao.getPreviousUserMessage(target.id)
+                    ?: error("找不到这条回复对应的用户消息")
+            } else {
+                target
+            }
+            val nextMessage = messageDao.getNextMessage(userMessage.id)
+            val previousReply = if (target.isFromAtri) target else nextMessage?.takeIf { it.isFromAtri }
+            val history = messageDao.getHistoryThrough(userMessage.id, 20).asReversed()
+            check(history.lastOrNull()?.id == userMessage.id) { "原消息已删除" }
+            val reply = requestReply(userMessage, history)
+
+            database.withTransaction {
+                val currentUser = messageDao.getMessageById(userMessage.id)
+                check(currentUser?.isDeleted == false && currentUser.content == userMessage.content) {
+                    "原消息已更改，请重新生成"
+                }
+                if (previousReply == null) {
+                    val timestamp = if (nextMessage == null) {
+                        maxOf(System.currentTimeMillis(), userMessage.timestamp + 1)
+                    } else {
+                        userMessage.timestamp
+                    }
+                    messageDao.insert(MessageEntity(content = reply, isFromAtri = true, timestamp = timestamp))
+                } else {
+                    val currentReply = messageDao.getMessageById(previousReply.id)
+                    check(currentReply?.isDeleted == false && currentReply == previousReply) {
+                        "原回复已更改，请重新生成"
+                    }
+                    saveMessageVersion(currentReply, reply, currentReply.attachments)
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    suspend fun persistAtriMessage(finalMessage: MessageEntity) = withContext(Dispatchers.IO) {
-        val existing = messageDao.getMessageById(finalMessage.id)
-        val persisted = if (existing == null) {
+    suspend fun persistAtriMessage(userMessageId: String, finalMessage: MessageEntity) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            check(messageDao.getMessageById(userMessageId)?.isDeleted == false) { "原消息已删除" }
             messageDao.insert(finalMessage)
-            finalMessage
-        } else {
-            saveMessageVersion(
-                message = existing,
-                newContent = finalMessage.content,
-                newAttachments = finalMessage.attachments
-            )
         }
-        markConversationTouched(persisted.timestamp)
     }
 
     suspend fun editMessage(
@@ -173,13 +175,10 @@ class ChatRepository(
         newContent: String,
         newAttachments: List<me.atri.data.model.Attachment>? = null
     ) = withContext(Dispatchers.IO) {
-        val message = messageDao.getMessageById(id) ?: return@withContext
-        val attachmentsToUse = newAttachments ?: message.attachments
-        saveMessageVersion(
-            message = message,
-            newContent = newContent,
-            newAttachments = attachmentsToUse
-        )
+        database.withTransaction {
+            val message = messageDao.getMessageById(id)?.takeUnless { it.isDeleted } ?: return@withTransaction
+            saveMessageVersion(message, newContent, newAttachments ?: message.attachments)
+        }
     }
 
     suspend fun deleteMessage(id: String) = withContext(Dispatchers.IO) {
@@ -192,16 +191,6 @@ class ChatRepository(
 
     suspend fun toggleImportant(id: String, important: Boolean) {
         messageDao.updateImportant(id, important)
-    }
-
-    suspend fun regenerateMessage(messageId: String, newContent: String) = withContext(Dispatchers.IO) {
-        val message = messageDao.getRecentMessages(1000).find { it.id == messageId } ?: return@withContext
-        if (!message.isFromAtri) return@withContext
-        saveMessageVersion(
-            message = message,
-            newContent = newContent,
-            newAttachments = message.attachments
-        )
     }
 
     private suspend fun saveMessageVersion(
@@ -222,47 +211,30 @@ class ChatRepository(
             )
         }
 
-        val newVersionIndex = message.totalVersions
-        val maxVersions = 5
-
-        val updatedMessage = if (newVersionIndex < maxVersions) {
-            messageVersionDao.insert(
-                MessageVersionEntity(
-                    messageId = message.id,
-                    content = newContent,
-                    attachments = newAttachments,
-                    versionIndex = newVersionIndex
-                )
-            )
-
-            message.copy(
-                content = newContent,
-                attachments = newAttachments,
-                currentVersionIndex = newVersionIndex,
-                totalVersions = newVersionIndex + 1
-            )
-        } else {
-            message.copy(
-                content = newContent,
-                attachments = newAttachments
-            )
-        }
-
+        val newVersionIndex = ((existingVersions.lastOrNull()?.versionIndex ?: 0) + 1).coerceAtMost(4)
+        val version = existingVersions.firstOrNull { it.versionIndex == newVersionIndex }
+            ?: MessageVersionEntity(messageId = message.id, content = newContent, versionIndex = newVersionIndex)
+        messageVersionDao.insert(
+            version.copy(content = newContent, attachments = newAttachments, timestamp = System.currentTimeMillis())
+        )
+        val updatedMessage = message.copy(
+            content = newContent,
+            attachments = newAttachments,
+            currentVersionIndex = newVersionIndex,
+            totalVersions = newVersionIndex + 1
+        )
         messageDao.update(updatedMessage)
         return updatedMessage
     }
 
     suspend fun switchMessageVersion(messageId: String, versionIndex: Int) = withContext(Dispatchers.IO) {
-        val message = messageDao.getRecentMessages(1000).find { it.id == messageId } ?: return@withContext
-        val version = messageVersionDao.getVersion(messageId, versionIndex) ?: return@withContext
-
-        messageDao.update(
-            message.copy(
-                content = version.content,
-                attachments = version.attachments,
-                currentVersionIndex = versionIndex
+        database.withTransaction {
+            val message = messageDao.getMessageById(messageId)?.takeUnless { it.isDeleted } ?: return@withTransaction
+            val version = messageVersionDao.getVersion(messageId, versionIndex) ?: return@withTransaction
+            messageDao.update(
+                message.copy(content = version.content, attachments = version.attachments, currentVersionIndex = versionIndex)
             )
-        )
+        }
     }
 
     suspend fun getMessageVersions(messageId: String): List<MessageVersionEntity> =
@@ -270,53 +242,29 @@ class ChatRepository(
             messageVersionDao.getVersions(messageId)
         }
 
-    private suspend fun buildChatMessages(latestUserContent: String? = null): List<OpenAiChatRequest.Message> {
-        val includeTodo = shouldIncludeTodo(latestUserContent)
-        val askingTime = shouldIncludeTime(latestUserContent)
+    private suspend fun requestReply(
+        userMessage: MessageEntity,
+        earlierHistory: List<MessageEntity>? = null
+    ): String {
+        val includeTodo = shouldIncludeTodo(userMessage.content)
+        val askingTime = shouldIncludeTime(userMessage.content)
         val historyLimit = if (askingTime || includeTodo) 12 else 20
-        val history = messageDao.getRecentMessages(historyLimit).reversed()
-        val messages = mutableListOf<OpenAiChatRequest.Message>()
-        val todos = if (includeTodo) todoRepository.getAllTodos() else emptyList()
-
-        // 系统提示词始终包含当前时间，让模型始终有时间感知
-        val systemPrompt = SakiPrompts.CHAT_SYSTEM_PROMPT.trim() + "\n" + buildTimeHeader()
-        messages.add(
-            OpenAiChatRequest.Message(role = "system", content = systemPrompt)
-        )
-
-        // 如果涉及待办，额外注入待办信息
+        val history = earlierHistory?.takeLast(historyLimit)
+            ?: (messageDao.getRecentMessages(historyLimit).filter { it.id != userMessage.id }
+                .take(historyLimit - 1).reversed() + userMessage)
+        val systemPrompt = StringBuilder(SakiPrompts.CHAT_SYSTEM_PROMPT.trim())
+            .appendLine().appendLine(buildTimeHeader())
+        if (askingTime) systemPrompt.appendLine("请严格根据以上时间回答用户的问题。")
         if (includeTodo) {
-            messages.add(
-                OpenAiChatRequest.Message(
-                    role = "system",
-                    content = buildRealtimeContext(todos, includeTodo = true)
-                )
-            )
+            systemPrompt.appendLine(buildTodoSummary(todoRepository.getAllTodos()))
+            systemPrompt.appendLine("仅在用户明确询问待办、任务或完成情况时引用清单。")
         }
-
-        history.forEachIndexed { index, message ->
-            val role = if (message.isFromAtri) "assistant" else "user"
-            val isLastUser = !message.isFromAtri && index == history.lastIndex
-            // 用户问时间/待办时，在最后一条用户消息前再次强调实时信息
-            if (isLastUser && (askingTime || includeTodo)) {
-                val reminder = if (askingTime) {
-                    buildTimeHeader() + "\n请严格根据以上时间回答用户的问题。"
-                } else {
-                    buildRealtimeContext(todos, includeTodo = true)
-                }
-                messages.add(OpenAiChatRequest.Message(role = "system", content = reminder))
+        val messages = listOf(OpenAiChatRequest.Message(role = "system", content = systemPrompt.toString())) +
+            history.map { message ->
+                val role = if (message.isFromAtri) "assistant" else "user"
+                OpenAiChatRequest.Message(role = role, content = message.content)
             }
-            messages.add(OpenAiChatRequest.Message(role = role, content = message.content))
-        }
-        return messages
-    }
-
-    private suspend fun markConversationTouched(timestamp: Long) {
-        val date = Instant.ofEpochMilli(timestamp)
-            .atZone(zoneId)
-            .toLocalDate()
-            .format(isoFormatter)
-        preferencesStore.setLastConversationDate(date)
+        return openAiClient.chat(messages, temperature = if (askingTime || includeTodo) 0.2 else 0.7).getOrThrow()
     }
 
     suspend fun fetchLastConversationInfo(): Result<LastConversationInfo?> = withContext(Dispatchers.IO) {

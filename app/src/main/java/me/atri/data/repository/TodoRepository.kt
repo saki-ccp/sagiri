@@ -38,8 +38,14 @@ class TodoRepository(
         val trimmed = content.trim()
         if (trimmed.isBlank()) return@withContext null
         val candidates = todoDao.getAllList().filter { !it.isDone }
-        val matched = candidates.firstOrNull { it.content.contains(trimmed, ignoreCase = true) }
-            ?: candidates.firstOrNull { trimmed.contains(it.content, ignoreCase = true) }
+        val exactMatches = candidates.filter { it.content.equals(trimmed, ignoreCase = true) }
+        val matched = if (exactMatches.isNotEmpty()) {
+            exactMatches.singleOrNull()
+        } else {
+            candidates.singleOrNull {
+                it.content.contains(trimmed, ignoreCase = true) || trimmed.contains(it.content, ignoreCase = true)
+            }
+        }
         if (matched != null) {
             todoDao.updateDone(matched.id, true, System.currentTimeMillis())
         }

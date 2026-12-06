@@ -9,8 +9,8 @@ import org.koin.dsl.module
 
 val repositoryModule = module {
     single { ChatRepository(get(), get(), get(), get(), get()) }
-    single { DiaryRepository(get(), get(), get()) }
+    single { DiaryRepository(get(), get(), get(), get()) }
     single { TodoRepository(get()) }
     single { MemoRepository(get()) }
-    single { UserDataManager(get(), get()) }
+    single { UserDataManager(get()) }
 }

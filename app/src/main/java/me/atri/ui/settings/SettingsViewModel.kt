@@ -2,6 +2,7 @@ package me.atri.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,12 +10,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import me.atri.data.UserDataManager
 import me.atri.data.api.OpenAiClient
+import me.atri.data.api.buildOpenAiEndpoint
 import me.atri.data.datastore.PreferencesStore
 
 data class SettingsUiState(
     val userName: String = "",
     val apiUrl: String = "",
     val apiKey: String = "",
+    val apiKeyIssue: String? = null,
     val modelName: String = "",
     val backgroundPath: String = "",
     val avatarPath: String = "",
@@ -46,18 +49,15 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            preferencesStore.apiUrl.collect { url ->
-                _uiState.update { it.copy(apiUrl = url) }
-            }
-        }
-        viewModelScope.launch {
-            preferencesStore.apiKey.collect { key ->
-                _uiState.update { it.copy(apiKey = key) }
-            }
-        }
-        viewModelScope.launch {
-            preferencesStore.modelName.collect { model ->
-                _uiState.update { it.copy(modelName = model) }
+            preferencesStore.modelConnection.collect { connection ->
+                _uiState.update {
+                    it.copy(
+                        apiUrl = connection.baseUrl,
+                        modelName = connection.modelName,
+                        apiKey = connection.apiKey,
+                        apiKeyIssue = connection.apiKeyIssue
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -86,16 +86,38 @@ class SettingsViewModel(
 
     fun updateApiUrl(url: String) {
         viewModelScope.launch {
+            if (buildOpenAiEndpoint(url, "chat/completions") == null) {
+                _uiState.update { it.copy(statusMessage = "请输入有效的 Base URL（http:// 或 https://）") }
+                return@launch
+            }
             _uiState.update { it.copy(isLoading = true, statusMessage = null) }
-            preferencesStore.setApiUrl(url)
-            _uiState.update { it.copy(isLoading = false, statusMessage = "已保存 Base URL") }
+            try {
+                preferencesStore.setApiUrl(url)
+                _uiState.update { it.copy(statusMessage = "已保存 Base URL") }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                _uiState.update { it.copy(statusMessage = "无法保存 Base URL，请检查已保存的 API Key。") }
+            } finally {
+                _uiState.update { it.copy(isLoading = false) }
+            }
         }
     }
 
     fun updateApiKey(key: String) {
         viewModelScope.launch {
-            preferencesStore.setApiKey(key.trim())
-            _uiState.update { it.copy(statusMessage = "已保存 API Key") }
+            if (key.trim().any { it !in '!'..'~' }) {
+                _uiState.update { it.copy(statusMessage = "API Key 中含有无效字符。") }
+                return@launch
+            }
+            try {
+                preferencesStore.setApiKey(key)
+                _uiState.update { it.copy(statusMessage = if (key.isBlank()) "已清除 API Key" else "已保存 API Key") }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                _uiState.update { it.copy(statusMessage = "无法加密并保存 API Key，请重试。") }
+            }
         }
     }
 
@@ -109,7 +131,7 @@ class SettingsViewModel(
     fun refreshModelList() {
         if (_uiState.value.modelsLoading) return
         viewModelScope.launch {
-            _uiState.update { it.copy(modelsLoading = true, statusMessage = null) }
+            _uiState.update { it.copy(modelsLoading = true, availableModels = emptyList(), statusMessage = null) }
             val result = openAiClient.fetchModels()
             _uiState.update { state ->
                 result.fold(
@@ -169,12 +191,12 @@ class SettingsViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isClearing = true, statusMessage = null) }
             runCatching {
-                userDataManager.clearLocalDataAndResetUser()
+                userDataManager.clearLocalData()
             }.onSuccess {
                 _uiState.update {
                     it.copy(
                         isClearing = false,
-                        statusMessage = "已清空聊天与日记，本地重新开始。"
+                        statusMessage = "已清空本地聊天、日记、待办和备忘录。"
                     )
                 }
             }.onFailure { error ->
